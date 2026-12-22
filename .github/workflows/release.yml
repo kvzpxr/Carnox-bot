@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  models: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -23,35 +24,119 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Determine next version
+      - name: Determine next version with AI
         id: version
         env:
+          GH_TOKEN: ${{ github.token }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: |
-          LATEST_TAG=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import urllib.error
+          import urllib.request
 
-          if [ -z "$LATEST_TAG" ]; then
-            NEXT_TAG="v1.0.0"
-          else
-            VERSION="${LATEST_TAG#v}"
-            IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          def run(cmd):
+              return subprocess.check_output(cmd, text=True, errors="replace").strip()
 
-            if echo "$COMMIT_MSG" | grep -qiE 'BREAKING CHANGE|\[major\]|^[a-z]+(\([^)]+\))?!:'; then
-              MAJOR=$((MAJOR + 1))
-              MINOR=0
-              PATCH=0
-            elif echo "$COMMIT_MSG" | grep -qiE '\[minor\]|^feat(\([^)]+\))?:'; then
-              MINOR=$((MINOR + 1))
-              PATCH=0
-            else
-              PATCH=$((PATCH + 1))
-            fi
+          tags_raw = run(["git", "tag", "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname"])
+          latest_tag = tags_raw.splitlines()[0].strip() if tags_raw else ""
 
-            NEXT_TAG="v${MAJOR}.${MINOR}.${PATCH}"
-          fi
+          if not latest_tag:
+              next_tag = "v1.0.0"
+              bump = "initial"
+              reason = "Initial release."
+          else:
+              major, minor, patch = map(int, latest_tag.lstrip("v").split("."))
+              commit_msg = os.environ.get("COMMIT_MSG", "")
+              msg_lower = commit_msg.lower()
 
-          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
-          echo "Previous tag: ${LATEST_TAG:-none} -> Next tag: ${NEXT_TAG}"
+              # Collect commits and diff since the previous tag
+              commits = run(["git", "log", f"{latest_tag}..HEAD", "--pretty=format:- %s"])
+              diff_stat = run(["git", "diff", "--stat", f"{latest_tag}..HEAD"])
+              diff_text = run(["git", "diff", f"{latest_tag}..HEAD", "--", ".", ":!*.onnx", ":!*.pyc"])
+              max_diff_chars = 12000
+              if len(diff_text) > max_diff_chars:
+                  diff_text = diff_text[:max_diff_chars] + "\n... (diff truncated)"
+
+              # Manual override tags always win
+              bump = None
+              reason = ""
+              if "[major]" in msg_lower:
+                  bump, reason = "major", "Manual [major] tag in commit message."
+              elif "[minor]" in msg_lower:
+                  bump, reason = "minor", "Manual [minor] tag in commit message."
+              elif "[patch]" in msg_lower:
+                  bump, reason = "patch", "Manual [patch] tag in commit message."
+
+              if bump is None:
+                  prompt = (
+                      "You are a semantic versioning assistant for a Discord bot repository.\n"
+                      "Analyze the commits and git diff since the last release and choose the version bump:\n"
+                      "- major (X): breaking changes (removed/renamed commands users rely on, incompatible database schema changes, major rewrite)\n"
+                      "- minor (Y): new backwards-compatible features, new commands, new user-facing options/config settings\n"
+                      "- patch (Z): bug fixes, limit tweaks, refactors, documentation, license, gitignore, or workflow-only changes\n\n"
+                      f"Previous tag: {latest_tag}\n\n"
+                      f"Commits:\n{commits}\n\n"
+                      f"Diff stat:\n{diff_stat}\n\n"
+                      f"Diff:\n{diff_text}\n\n"
+                      'Reply ONLY with valid JSON: {"bump": "major"|"minor"|"patch", "reason": "short one-sentence explanation"}'
+                  )
+
+                  payload = json.dumps({
+                      "model": "openai/gpt-4o-mini",
+                      "temperature": 0,
+                      "messages": [
+                          {"role": "system", "content": "Respond only with a JSON object containing bump and reason."},
+                          {"role": "user", "content": prompt},
+                      ],
+                  }).encode("utf-8")
+
+                  req = urllib.request.Request(
+                      "https://models.github.ai/inference/chat/completions",
+                      data=payload,
+                      headers={
+                          "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                          "Content-Type": "application/json",
+                          "Accept": "application/vnd.github+json",
+                      },
+                      method="POST",
+                  )
+
+                  try:
+                      with urllib.request.urlopen(req, timeout=30) as resp:
+                          data = json.loads(resp.read().decode("utf-8"))
+                      content = data["choices"][0]["message"]["content"].strip()
+                      match = re.search(r"\{.*\}", content, re.DOTALL)
+                      parsed = json.loads(match.group(0) if match else content)
+                      candidate = str(parsed.get("bump", "")).lower().strip()
+                      if candidate in ("major", "minor", "patch"):
+                          bump = candidate
+                          reason = str(parsed.get("reason", "")).strip() or f"AI selected {bump} bump."
+                      else:
+                          raise ValueError(f"Unexpected bump value: {candidate!r}")
+                  except Exception as exc:
+                      print(f"AI classification failed ({exc!r}); defaulting to patch.")
+                      bump = "patch"
+                      reason = "Defaulted to patch because AI classification was unavailable."
+
+              if bump == "major":
+                  major, minor, patch = major + 1, 0, 0
+              elif bump == "minor":
+                  minor, patch = minor + 1, 0
+              else:
+                  patch += 1
+
+              next_tag = f"v{major}.{minor}.{patch}"
+
+          print(f"Previous tag: {latest_tag or 'none'} -> Next tag: {next_tag} ({bump}: {reason})")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={next_tag}\n")
+              out.write(f"bump={bump}\n")
+              out.write(f"reason={reason.replace(chr(10), ' ')}\n")
+          PY
 
       - name: Create and push git tag
         env:
@@ -66,7 +151,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NEXT_TAG: ${{ steps.version.outputs.tag }}
+          BUMP: ${{ steps.version.outputs.bump }}
+          REASON: ${{ steps.version.outputs.reason }}
         run: |
+          NOTES_HEADER="Version bump: \`${BUMP}\` — ${REASON}"
           gh release create "$NEXT_TAG" \
             --title "$NEXT_TAG" \
+            --notes "$NOTES_HEADER" \
             --generate-notes
